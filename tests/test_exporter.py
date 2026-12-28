@@ -3,6 +3,7 @@ DSM 7.2 / Cloud Sync 2.7.2) and log lines captured from a real daemon."""
 
 import sqlite3
 import sys
+import threading
 
 import pytest
 
@@ -248,8 +249,43 @@ def test_unreadable_db_counts_error(repo):
     assert m['cloudsync_db_read_errors_total{db="connection/7/server-db"}'] == 1
 
 
+def test_render_does_not_wait_for_cold_scan_or_refresh(repo):
+    ex = exporter.Exporter(str(repo))
+    started, release = threading.Event(), threading.Event()
+
+    def slow():
+        started.set()
+        assert release.wait(5)
+        return ex._indexes()
+
+    ex.index_cache.collect = slow
+    worker = threading.Thread(target=ex.index_cache.refresh)
+    worker.start()
+    try:
+        assert started.wait(2)
+        assert "cloudsync_db_last_success_timestamp_seconds" not in ex.render()
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join(5)
+    first = parse(ex.render())
+    assert first["cloudsync_db_up"] == 1
+    ex.index_cache.collect = lambda: 1 / 0
+    ex.index_cache.refresh()
+    failed = parse(ex.render())
+    assert failed["cloudsync_db_up"] == 0
+    assert failed["cloudsync_db_refresh_failures_total"] == 1
+    key = "cloudsync_db_last_success_timestamp_seconds"
+    assert first[key] == failed[key]
+    assert failed["cloudsync_config_db_bytes"] == first["cloudsync_config_db_bytes"]
+    ex.index_cache.collect = ex._indexes
+    ex.index_cache.refresh()
+    assert parse(ex.render())["cloudsync_db_up"] == 1
+
+
 def test_exporter_caches_db_snapshot(repo):
     ex = exporter.Exporter(str(repo), refresh=3600)
+    ex.index_cache.refresh()
     first = ex.render()
     conn = sqlite3.connect(repo / "db" / "config.sqlite")
     conn.execute("UPDATE connection_table SET pull_event_period = 5")

@@ -21,8 +21,8 @@ what the databases cannot tell:
   Cloud Sync UI shows: `uptodate`/`syncing`/`pause`/... and the number of
   files still to be processed (`unfinished_files`).
 
-Stdlib only.  Metrics are cached for REFRESH_INTERVAL seconds so a busy
-Prometheus cannot hammer 100+ MB databases.
+Stdlib only. Independent workers refresh the large indexes and the small
+rolling history. Scrapes only read published snapshots.
 """
 
 from __future__ import annotations
@@ -41,11 +41,14 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from uploads import UploadTracker
+
 REPO = os.environ.get("CLOUDSYNC_REPO", "/cloudsync").rstrip("/")
 LOG_DIR = os.environ.get("CLOUDSYNC_LOG_DIR", "").rstrip("/")
 LOG_FILE = os.environ.get("CLOUDSYNC_LOG_FILE", "synocloudsync.log")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "9840"))
 REFRESH_INTERVAL = float(os.environ.get("REFRESH_INTERVAL", "30"))
+HISTORY_INTERVAL = float(os.environ.get("HISTORY_INTERVAL", "2"))
 LOG_POLL_INTERVAL = float(os.environ.get("LOG_POLL_INTERVAL", "5"))
 THROTTLE_WINDOW = float(os.environ.get("THROTTLE_WINDOW", "60"))
 DSM_URL = os.environ.get("DSM_URL", "").rstrip("/")
@@ -264,7 +267,7 @@ class DbCollector:
 
     # -- collection --------------------------------------------------------
 
-    def collect(self):
+    def collect(self, include_history=True):
         s = Sample()
         start = time.monotonic()
         repo_ok = os.path.isdir(os.path.join(self.repo, "db"))
@@ -276,7 +279,8 @@ class DbCollector:
             self._collect_sessions(s, sessions)
             self._collect_connections(s, connections, sessions)
             self._collect_resume(s, sessions)
-            self._collect_history(s)
+            if include_history:
+                self._collect_history(s)
         for name, n in sorted(self.read_errors.items()):
             s.add("cloudsync_db_read_errors_total", "counter",
                   "SQLite open/query failures per database", {"db": name}, n)
@@ -1044,37 +1048,99 @@ def dsm_metrics(client):
 
 # ------------------------------------------------------------------- HTTP --
 
+class Snapshot:
+    """One writer, immutable published samples. Never hold the lock during I/O."""
+
+    def __init__(self, kind, collect, interval):
+        self.kind = kind
+        self.collect = collect
+        self.interval = max(1.0, interval)
+        self.lock = threading.Lock()
+        self.value = Sample()
+        self.timestamp = None
+        self.ok = False
+        self.failures = 0
+
+    def refresh(self):
+        try:
+            result = self.collect()
+        except Exception as exc:  # Keep the worker alive and preserve the last good sample.
+            with self.lock:
+                self.ok = False
+                self.failures += 1
+            log(f"{self.kind} refresh failed: {type(exc).__name__}")
+            return
+        with self.lock:
+            self.value = result
+            self.timestamp = time.time()
+            self.ok = True
+
+    def run(self):
+        while True:
+            self.refresh()
+            time.sleep(self.interval)
+
+    def start(self):
+        threading.Thread(target=self.run, name=self.kind, daemon=True).start()
+
+    def append(self, s):
+        with self.lock:
+            stamp, value, ok, failures = self.timestamp, self.value, self.ok, self.failures
+        prefix = f"cloudsync_{self.kind}"
+        s.add(prefix + "_up", "gauge", "Last background refresh succeeded", {}, int(ok))
+        s.add(prefix + "_refresh_failures_total", "counter",
+              "Failed background refreshes", {}, failures)
+        if stamp is not None:
+            s.add(prefix + "_last_success_timestamp_seconds", "gauge",
+                  "Unix time of the latest successful background refresh", {}, stamp)
+            if self.kind == "db":
+                s.add("cloudsync_exporter_cache_age_seconds", "gauge",
+                      "Age of the database snapshot served", {},
+                      round(max(0, time.time() - stamp), 1))
+            s.merge(value)
+
+
 class Exporter:
     def __init__(self, repo, log_state=None, dsm=None, refresh=REFRESH_INTERVAL):
         self.db = DbCollector(repo)
+        self.history = DbCollector(repo)
+        self.uploads = UploadTracker(repo, open_ro, Sample)
         self.log_state = log_state
         self.dsm = dsm
-        self.refresh = refresh
-        self.cache = None
-        self.cache_at = 0.0
+        self.index_cache = Snapshot("db", self._indexes, refresh)
+        self.upload_cache = Snapshot("upload", self._recent, HISTORY_INTERVAL)
         self.lock = threading.Lock()
         self.scrapes = 0
 
-    def db_sample(self):
-        with self.lock:
-            if self.cache is None or time.monotonic() - self.cache_at >= self.refresh:
-                self.cache = self.db.collect()
-                self.cache_at = time.monotonic()
-            return self.cache
+    def _indexes(self):
+        before = sum(self.db.read_errors.values())
+        sample = self.db.collect(include_history=False)
+        if ("cloudsync_connection_status" not in sample.families
+                or sum(self.db.read_errors.values()) != before):
+            raise RuntimeError("incomplete index snapshot")
+        return sample
+
+    def _recent(self):
+        sample = self.uploads.collect()
+        self.history._collect_history(sample)
+        return sample
+
+    def start(self):
+        self.upload_cache.start()
+        self.index_cache.start()
 
     def render(self):
-        self.scrapes += 1
+        with self.lock:
+            self.scrapes += 1
+            scrapes = self.scrapes
         s = Sample()
-        s.merge(self.db_sample())
+        self.index_cache.append(s)
+        self.upload_cache.append(s)
         if self.log_state is not None:
             s.merge(log_metrics(self.log_state))
         if self.dsm is not None:
             s.merge(dsm_metrics(self.dsm))
-        s.add("cloudsync_exporter_scrapes_total", "counter", "Scrapes served", {},
-              self.scrapes)
-        s.add("cloudsync_exporter_cache_age_seconds", "gauge",
-              "Age of the database snapshot served", {},
-              round(time.monotonic() - self.cache_at, 1))
+        s.add("cloudsync_exporter_scrapes_total", "counter", "Scrapes served", {}, scrapes)
         return s.render()
 
 
@@ -1131,6 +1197,7 @@ def main():
     server = ThreadingHTTPServer(("", LISTEN_PORT), make_handler(exporter))
     log(f"cloudsync-exporter listening on :{LISTEN_PORT}, repo={REPO}, "
         f"log={'on' if log_state else 'off'}, dsm={'on' if dsm else 'off'}")
+    exporter.start()
     server.serve_forever()
 
 

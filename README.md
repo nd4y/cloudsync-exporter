@@ -99,6 +99,12 @@ Observed on Cloud Sync 2.7.2: `client_type` 1 = Google Drive, 11 = WebDAV;
 | `cloudsync_remote_pending_raw_events` | raw change notifications not yet expanded |
 | `cloudsync_resumable_transfers{sess_id}`, `cloudsync_resumable_transfer_retries` | from `db/resume-info-db.sqlite` |
 
+### Background collection and upload rates
+
+HTTP scrapes read snapshots even during an index scan. A cold start omits metrics until their first snapshot. Check `cloudsync_db_up`, `cloudsync_upload_up` and the respective `_last_success_timestamp_seconds` gauges for failures and stale data. Failed scans retain the previous snapshot. For large repositories set `REFRESH_INTERVAL` to e.g. 900 seconds to limit full scans.
+
+The independent history poller runs every `HISTORY_INTERVAL` seconds (default 2). It counts completed uploads per connection and looks up source sizes by indexed session path. Use `rate(cloudsync_upload_bytes_total[15m]) * 8 / 1e6` for estimated payload Mbit/s and `rate(cloudsync_upload_files_total[15m])` for files/s. Bytes accrue at completion and exclude protocol overhead. Concurrent edits can change the indexed size. Check `cloudsync_upload_unknown_size_files_total` and `cloudsync_upload_history_gaps_total` for missing sizes or events. The first poll sets a baseline without replaying prior uploads.
+
 ### History (`db/history.sqlite`)
 
 The daemon keeps the last 500 events per connection. The exporter remembers the
