@@ -331,6 +331,29 @@ def feed(text, now=1000.0):
     return st
 
 
+def test_enqueued_rescan_and_detector_only():
+    prefix = "2026-09-07T15:21:38+03:00 st1 syno-cloud-syncd[1]: [INFO] "
+    st = feed(LOG)
+    lines = [
+        "worker.cpp(6717): PushUploadEvent: /nested/a.txt",
+        "worker.cpp(6717): PushUploadEvent: /nested/b.txt",
+        "worker.cpp(4902): Worker (1): rescaning directory '/nested'",
+        "worker.cpp(1062): Worker (1): current event: Event<EV_ADD> (PROCESSING): [1] /a",
+        "worker.cpp(1994): Worker (1): UploadLocal '/a'",
+        "worker.cpp(898): Worker (1): HandleError: Successful.",
+    ]
+    for line in lines:
+        exporter.parse_log_line(prefix + line, st)
+    text = exporter.log_metrics(st).render()
+    assert 'cloudsync_enqueued_events_total{source="rescan"} 2' in text
+    assert 'cloudsync_enqueued_events_total{source="detector"} 1' in text
+    assert "/nested" not in text
+    idle = feed(LOG.splitlines()[0])
+    idle_text = exporter.log_metrics(idle).render()
+    assert 'cloudsync_enqueued_events_total{source="rescan"} 0' in idle_text
+    assert 'cloudsync_enqueued_events_total{source="detector"} 0' in idle_text
+
+
 def test_log_parser_counters():
     st = feed(LOG)
     m = parse(exporter.log_metrics(st, now=1000.0).render())

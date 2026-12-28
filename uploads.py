@@ -4,10 +4,14 @@ The local index estimates bytes of completed files, not wire traffic or
 progress on in-flight files. No user files are opened and no paths exported.
 """
 
+import hashlib
 import os
 import sqlite3
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import closing
+
+REPEAT_WINDOW_SECONDS = 300
+MAX_RECENT_UPLOADS = 65_536
 
 
 class UploadTracker:
@@ -22,6 +26,10 @@ class UploadTracker:
         self.sizes = Counter()
         self.unknown = Counter()
         self.gaps = 0
+        self.recent = OrderedDict()
+        self.repeats = Counter()
+        self.evictions = Counter()
+        self.skipped = Counter()
 
     def _config(self):
         with closing(self.open_ro(os.path.join(self.repo, "db", "config.sqlite"))) as db:
@@ -46,12 +54,39 @@ class UploadTracker:
                 return end, [], 0
             # IDs are shared across connections. Include non-upload events in
             # the gap calculation, even when only one connection rotated.
+            # Keep file and byte counters useful on schemas lacking event time.
+            has_time = any(r[1] == "time" for r in db.execute("PRAGMA table_info(history_table)"))
+            stamp = "time" if has_time else "NULL"
             rows = db.execute(
-                "SELECT conn_id, sess_id, CASE WHEN action=2 AND file_type=0 "
+                f"SELECT conn_id, sess_id, {stamp}, CASE WHEN action=2 AND file_type=0 "
                 "AND log_level=0 AND error_code=0 THEN COALESCE(path, '') END "
-                "FROM history_table WHERE id>?", (self.last_id,)
+                "FROM history_table WHERE id>? ORDER BY id", (self.last_id,)
             ).fetchall()
             return end, rows, end - self.last_id - len(rows)
+
+    def _remember(self, cid, sid, stamp, path):
+        # History IDs disambiguate completions in the same second. Never retain
+        # paths or export path-level labels. A modified file can also be a repeat.
+        if not path or sid is None or not isinstance(stamp, int) or stamp <= 0:
+            self.skipped[cid] += 1
+            return
+        cutoff = stamp - REPEAT_WINDOW_SECONDS
+        while self.recent and next(iter(self.recent.values())) < cutoff:
+            self.recent.popitem(last=False)
+        key = (cid, sid, hashlib.blake2b(path.encode(), digest_size=16).digest())
+        previous = self.recent.get(key)
+        if previous is not None:
+            if previous > stamp:
+                # Out-of-order time cannot establish an earlier completion.
+                self.skipped[cid] += 1
+                return
+            if previous >= cutoff:
+                self.repeats[cid] += 1
+            self.recent.move_to_end(key)
+        self.recent[key] = stamp
+        if len(self.recent) > MAX_RECENT_UPLOADS:
+            evicted, _ = self.recent.popitem(last=False)
+            self.evictions[evicted[0]] += 1
 
     def _sizes(self, sid, paths):
         total = known = 0
@@ -79,7 +114,7 @@ class UploadTracker:
         sizes = Counter()
         known = Counter()
         batches = defaultdict(list)
-        for cid, sid, path in rows:
+        for cid, sid, _stamp, path in rows:
             if path is None or cid not in active:
                 continue
             files[cid] += 1
@@ -94,6 +129,11 @@ class UploadTracker:
             sizes[cid] += total
             known[cid] += count
 
+        if self.last_id is not None and end < self.last_id:
+            self.recent.clear()
+        for cid, sid, stamp, path in rows:
+            if path is not None and cid in active:
+                self._remember(cid, sid, stamp, path)
         self.files.update(files)
         self.sizes.update(sizes)
         self.unknown.update(files - known)
@@ -104,6 +144,15 @@ class UploadTracker:
             labels = {"conn_id": cid}
             s.add("cloudsync_upload_files_total", "counter",
                   "Successful file uploads observed since startup", labels, self.files[cid])
+            s.add("cloudsync_upload_repeats_total", "counter",
+                  "Uploads of the same session and path within 300s of the previous upload",
+                  labels, self.repeats[cid])
+            s.add("cloudsync_upload_repeat_evictions_total", "counter",
+                  "Entries displaced by the repeat tracker capacity limit",
+                  labels, self.evictions[cid])
+            s.add("cloudsync_upload_repeat_skipped_total", "counter",
+                  "Uploads with missing identity or unusable history time for repeat detection",
+                  labels, self.skipped[cid])
             s.add("cloudsync_upload_bytes_total", "counter",
                   "Estimated local payload bytes of completed uploads", labels, self.sizes[cid])
             s.add("cloudsync_upload_unknown_size_files_total", "counter",

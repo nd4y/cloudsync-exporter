@@ -105,6 +105,12 @@ HTTP scrapes read snapshots even during an index scan. A cold start omits metric
 
 The independent history poller runs every `HISTORY_INTERVAL` seconds (default 2). It counts completed uploads per connection and looks up source sizes by indexed session path. Use `rate(cloudsync_upload_bytes_total[15m]) * 8 / 1e6` for estimated payload Mbit/s and `rate(cloudsync_upload_files_total[15m])` for files/s. Bytes accrue at completion and exclude protocol overhead. Concurrent edits can change the indexed size. Check `cloudsync_upload_unknown_size_files_total` and `cloudsync_upload_history_gaps_total` for missing sizes or events. The first poll sets a baseline without replaying prior uploads.
 
+### Queue activity and repeated uploads
+
+The optional log tailer counts queue submissions in `cloudsync_enqueued_events_total`. The two sources are detector events and upload submissions during a directory rescan. The daemon omits the connection ID for rescan messages. Treat the sum as an estimate across all connections. Log loss, filters and event coalescing affect the relationship to the DSM queue.
+
+`cloudsync_upload_repeats_total` counts a successful file upload when the same path in the same session and connection was uploaded within the previous 300 seconds. A new revision also counts. The in-memory tracker keeps up to 65,536 path digests and warms up after restart. Watch `cloudsync_upload_repeat_evictions_total`, `cloudsync_upload_repeat_skipped_total` and history gaps for undercounts.
+
 ### History (`db/history.sqlite`)
 
 The daemon keeps the last 500 events per connection. The exporter remembers the

@@ -599,6 +599,7 @@ class LogState:
         self.results = {}          # HandleError text -> n
         self.uploads = {}          # sess -> n
         self.upload_failures = {}  # (sess, code) -> n
+        self.enqueued = {"detector": 0, "rescan": 0}
         self.events = {}           # (stage, type, sess) -> n   stage: pushed/processing/done
         self.resume_http = {}      # code -> n
         self.file_size = 0
@@ -612,6 +613,7 @@ RE_SET_THROTTLED = re.compile(r"Set throttled to wait (\d+) seconds")
 RE_HANDLE_ERROR = re.compile(r"HandleError: (.+?)\.?$")
 RE_UPLOAD_LOCAL = re.compile(r"UploadLocal '")
 RE_UPLOAD_FAILED = re.compile(r"Failed to RunUploadLocalProtocol \((-?\d+)\)")
+RE_RESCAN_UPLOAD = re.compile(r"^worker\.cpp\(\d+\): PushUploadEvent: /")
 RE_EVENT = re.compile(r"(PushEvent|current event|Done event): Event<(\w+)> \((\w+)\): \[(\d+)\]")
 RE_API_REASON = re.compile(r"error reason: \[(\w*)\]")
 RE_AUTH_REASON = re.compile(r"API auth error with reason: (\w+)")
@@ -646,6 +648,12 @@ def parse_log_line(line, st, now=None):
     if ts:
         st.last_ts = ts
 
+    # These rescan records have no connection or session identifier.
+    # Do not infer it from the most recently active worker.
+    if RE_RESCAN_UPLOAD.match(msg):
+        st.enqueued["rescan"] += 1
+        return
+
     worker = None
     wm = RE_WORKER.match(msg)
     if wm:
@@ -668,6 +676,8 @@ def parse_log_line(line, st, now=None):
     if t:
         kind, ev_type, _ev_state, sess = t.groups()
         stage = EVENT_STAGES[kind]
+        if kind == "PushEvent" and not worker and msg.startswith("dscs-detector.cpp("):
+            st.enqueued["detector"] += 1
         bump(st.events, (stage, ev_type, sess))
         if worker and stage == "processing":
             st.worker_sess[worker] = sess
@@ -807,6 +817,10 @@ def log_metrics(st, now=None):
               "1 if synocloudsync.log is being followed", {}, st.available)
         if not st.available and not st.lines:
             return s
+        for source, n in st.enqueued.items():
+            s.add("cloudsync_enqueued_events_total", "counter",
+                  "Logged queue submissions from change detection and directory rescans",
+                  {"source": source}, n)
         for level, n in sorted(st.lines.items()):
             s.add("cloudsync_log_lines_total", "counter", "Log lines seen by level",
                   {"level": level}, n)
